@@ -1,0 +1,209 @@
+---
+- name: configuration des serveurs web avec Nginx, Apache et MySQL
+  hosts: web_servers
+  become: true
+
+  vars: 
+    mysql_root_password: "password"
+    mysql_user: "appuser"
+    mysql_password: "password"
+    mysql_database: "appdb"
+
+  tasks:
+    - name: Mise à jour du cache apt
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Installation des paquets de base
+      apt: 
+        name:
+          - curl
+          - wget
+          - vim
+          - htop
+        state: present
+
+    - name: Installation de Nginx
+      apt: 
+        name: nginx
+        state: present
+
+    - name: Démarrage et activation de Nginx
+      systemd:
+        name: nginx
+        state: started
+        enabled: yes
+
+    - name: Configuration de la page par défaut Nginx
+      copy:
+        content: |
+          <!DOCTYPE html>
+          <html>
+            <head>
+              <title>{{inventory_hostname}}</title>
+            </head>
+
+            <body>
+              <h1>Bienvenue sur {{inventory_hostname}}</h1>
+              <p>Ce serveur fonctionne avec Nginx, apache et MySQL</p>
+              <p>Adresse IP : {{ansible_default_ipv4.address}}</p>
+            </body>
+          </html>
+        dest: /var/www/html/index.html
+      notify: restart nginx
+
+
+    # Installation d'Apache
+    - name: Installation d'Apache
+      apt:
+        name: apache2
+        state: present
+
+    - name: Modification du port Apache
+      lineinfile:
+        path: /etc/apache2/ports.conf
+        regexp: "^Listen 80"
+        line: 'Listen 8085'
+
+    - name: Configutation du virtual host Apache
+      copy: 
+        content: |
+          <VirtualHost *:8085>
+            ServerAdmin webmaster@localhost
+            DocumentRoot /var/www/apache
+
+            ErrorLog ${APACHE_LOG_DIR}/error.log
+            CustomLog ${APACHE_LOG_DIR}/access.log combined
+          </VirtualHost>
+        dest: /etc/apache2/sites-available/000-default.conf
+
+    - name: Création du répertoire Apache
+      file:
+        path: /var/www/apache
+        state: directory
+        owner: www-data
+        group: www-data
+        mode:  '0755'
+
+    - name: Configuration de la page défault Apache
+      copy:
+        content: |
+          <!DOCTYPE html>
+          <html>
+            <head>
+              <title>Apache sur {{inventory_hostname}}</title>
+            </head>
+            <body>
+              <h1>Apache fonctionne sur {{inventory_hostname}}</h1>
+              <p>Port: 8085</p>
+            </body>
+          </html>
+        dest: /var/www/apache/index.html
+        owner: www-data
+        group: www-data
+        mode: '0644'
+
+    - name: Démarrage et activation d'Apache
+      systemd:
+        name: apache2
+        state: started
+        enabled: yes
+
+    - name: Installation de MySQL server
+      apt:
+        name: mysql-server
+        state: present
+
+    - name: Démarrage et activation de MySQL
+      systemd:
+        name: mysql
+        state: started
+        enabled: yes
+    
+    - name: Attendre que MySQL soit complètement démarré
+      wait_for:
+        path: /var/run/mysqld/mysqld.sock
+        state: started
+        timeout: 30
+
+    - name: Configuration de la sécurité MySQL
+      shell: |
+        # Définir le mot de passe root et sécuriser l'installation
+        sudo mysql -e "ALTER USER 'root'@'localhost' IDENTIFIED WITH mysql_native_password BY '{{ mysql_root_password }}';"
+        sudo mysql -e "FLUSH PRIVILEGES;"
+
+        # Supprimer les utilisateurs anonymes
+        sudo mysql -e "DELETE FROM mysql.user WHERE User='';" -p{{ mysql_root_password }}
+        
+        # Supprimer l'accès root distant
+        sudo mysql -e "DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');" -p{{ mysql_root_password }}
+        
+        # Supprimer la base de test
+        sudo mysql -e "DROP DATABASE IF EXISTS test;" -p{{ mysql_root_password }}
+        sudo mysql -e "DELETE FROM mysql.db WHERE Db='test' OR Db='test\\_%';" -p{{ mysql_root_password }}
+        
+        # Recharger les privilèges
+        sudo mysql -e "FLUSH PRIVILEGES;" -p{{ mysql_root_password }}
+      args:
+        executable: /bin/bash
+      ignore_errors: true
+
+    - name: Création du fichier .my.cnf pour l'authentification root
+      copy:
+        content: |
+          [client]
+          user=root
+          password={{ mysql_root_password }}
+        dest: /root/.my.cnf
+        mode: 0600
+
+    - name: Création de la base de données
+      mysql_db:
+        name: "{{mysql_database}}"
+        state: present
+
+    - name: Création de l'utilisateur MySQL
+      mysql_user:
+        name: "{{mysql_user}}"
+        password: "{{mysql_password}}"
+        priv: "{{mysql_database}}.*:ALL"
+        host: '%'
+        state: present
+
+    - name: Configuration de MySQL pour écouter sur toutes les interfaces
+      lineinfile:
+        path: /etc/mysql/mysql.conf.d/mysqld.cnf
+        regexp: '^bind-address'
+        line: 'bind-address = 0.0.0.0'
+      notify: restart mysql
+
+    - name: Ouverture des portes dans le firewell UFW
+      ufw:
+        rule: allow
+        port: "{{item}}"
+        proto: tcp
+      
+      loop:
+        - 22
+        - 80
+        - 443
+        - 8085
+        - 3306
+
+  
+  handlers: 
+    - name: restart nginx
+      systemd:
+        name: nginx
+        state: restarted
+
+    - name: restart apache
+      systemd:
+        name: apache2
+        state: restarted
+
+    - name: restart mysql
+      systemd:
+        name: mysql
+        state: restarted
